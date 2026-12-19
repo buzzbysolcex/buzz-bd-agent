@@ -1,9 +1,9 @@
 /**
  * AIXBT Intel Scraper — Intel Source #34
- * Scrapes @aixbt_agent via twitterapi.io for narrative signals
+ * Reads @aixbt_agent for narrative signals
  * Feature flag: AIXBT_INTEL
  * PULSE priority 7c: every 240 ticks (~4h)
- * Cost: ~$0.54/month at 6 scrapes/day × 20 tweets
+ * Set BLIPBIRD_API_KEY for paid reads (one page per run).
  */
 
 const { getDB } = require("../db");
@@ -89,10 +89,12 @@ const BEARISH_WORDS = [
 ];
 
 /**
- * Fetch tweets from @aixbt_agent via twitterapi.io
+ * Fetch tweets from @aixbt_agent without forwarding a legacy credential.
  */
 async function fetchTweets(limit = 20) {
-  let apiKey = process.env.TWITTERAPI_IO_KEY;
+  const blipbirdKey = process.env.BLIPBIRD_API_KEY?.trim();
+  const host = blipbirdKey ? "api.blipbird.com" : "api.twitterapi.io";
+  let apiKey = blipbirdKey || process.env.TWITTERAPI_IO_KEY;
   // Fallback: read from .env file if not in process.env
   if (!apiKey) {
     try {
@@ -113,28 +115,37 @@ async function fetchTweets(limit = 20) {
     }
   }
   if (!apiKey) {
-    throw new Error("TWITTERAPI_IO_KEY not set — cannot scrape AIXBT");
+    throw new Error("Set BLIPBIRD_API_KEY to read the AIXBT timeline");
   }
 
-  const url = `https://api.twitterapi.io/twitter/user/last_tweets?userName=${AIXBT_USERNAME}&count=${limit}`;
+  const url = `https://${host}/twitter/user/last_tweets?userName=${AIXBT_USERNAME}&count=${limit}`;
   const response = await fetch(url, {
     headers: {
       "X-API-Key": apiKey,
       "Content-Type": "application/json",
     },
     signal: AbortSignal.timeout(15000),
+    redirect: "error",
   });
 
   if (!response.ok) {
-    throw new Error(
-      `twitterapi.io error: ${response.status} ${response.statusText}`,
-    );
+    if (!blipbirdKey && response.status === 410) {
+      throw new Error("TwitterAPI.io shut down. Set BLIPBIRD_API_KEY for AIXBT.");
+    }
+    throw new Error(`${host} error: ${response.status}`);
   }
 
   const data = await response.json();
-  // twitterapi.io wraps in { data: { tweets: [...] } }
-  const tweets = data?.data?.tweets || data?.tweets || [];
-  return tweets;
+  const tweets = data?.data?.tweets ?? data?.tweets;
+  if (
+    data?.error ||
+    data?.status === "error" ||
+    data?.status === "failed" ||
+    !Array.isArray(tweets)
+  ) {
+    throw new Error(`${host} returned an invalid AIXBT timeline`);
+  }
+  return tweets.slice(0, limit);
 }
 
 /**
@@ -207,13 +218,14 @@ function parseTweet(tweet) {
 }
 
 /**
- * Scrape @aixbt_agent — primary: twitterapi.io
+ * Scrape @aixbt_agent
  */
 async function scrapeAixbt() {
   if (!feature("AIXBT_INTEL")) {
     return { signals: [], error: "AIXBT_INTEL disabled" };
   }
 
+  const source = process.env.BLIPBIRD_API_KEY?.trim() ? "blipbird" : "twitterapi.io";
   try {
     const tweets = await fetchTweets(20);
     const signals = tweets
@@ -224,10 +236,10 @@ async function scrapeAixbt() {
       signals,
       raw_count: tweets.length,
       parsed_count: signals.length,
-      source: "twitterapi.io",
+      source,
     };
   } catch (err) {
-    return { signals: [], error: err.message, source: "twitterapi.io" };
+    return { signals: [], error: err.message, source };
   }
 }
 
